@@ -1,0 +1,80 @@
+#version 460
+
+// Multiple scattering look-up table, section 5 of Hillaire's EGSR 2020 sky technique.
+//
+// Light that has bounced more than once inside the atmosphere is what fills in the dark parts of the sky and the
+// shadowed side of everything under it. Tracing those orders is expensive, so Hillaire approximates them with
+// two assumptions: the scattered light is isotropic, and the medium around the sample point is uniform. Under
+// those assumptions each further order is the previous one multiplied by the same transfer factor, so the whole
+// infinite series collapses into a geometric sum:
+//
+//     Psi = L_2  * 1 / (1 - f)
+//
+// where L_2 is the second order luminance and f is the fraction of an isotropic unit radiance that the
+// surroundings scatter back. Both are averages over the sphere of directions, which is what the loop below
+// computes: 64 rays, each marched with a uniform phase function.
+//
+// A texel is addressed by sun zenith angle and altitude only, because the isotropic assumption leaves no view
+// dependence to store.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define SKY_SET 0
+#define SKY_PARAMS_BINDING 0
+#define SKY_TRANSMITTANCE_LUT_BINDING 1
+#include "Atmosphere.glsl"
+
+layout(set = 0, binding = 2, rgba32f) uniform image2D multiScatterOut;
+
+// 8 x 8 directions covering the sphere uniformly, marched with fewer steps than the sky view table since the
+// result is an average over all of them
+const int kDirectionsTheta = 8;
+const int kDirectionsPhi = 8;
+const int kSteps = 20;
+
+void main()
+{
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(sky.multiScatterLutSize);
+    if (any(greaterThanEqual(coord, size))) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+
+    float viewHeight;
+    float cosSunZenith;
+    skyMultiScatterLutParams(uv, viewHeight, cosSunZenith);
+
+    vec3 origin = vec3(0.0, 0.0, viewHeight);
+    vec3 sunDir = vec3(sqrt(max(1.0 - cosSunZenith * cosSunZenith, 0.0)), 0.0, cosSunZenith);
+
+    vec3 secondOrder = vec3(0.0);
+    vec3 transferFactor = vec3(0.0);
+
+    for (int i = 0; i < kDirectionsTheta; i++) {
+        // Uniform in the cosine, so the samples are spread evenly over solid angle
+        float cosTheta = 1.0 - 2.0 * (float(i) + 0.5) / float(kDirectionsTheta);
+        float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+
+        for (int j = 0; j < kDirectionsPhi; j++) {
+            float phi = 2.0 * SKY_PI * (float(j) + 0.5) / float(kDirectionsPhi);
+            vec3 dir = vec3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
+
+            // Unit illuminance, uniform phase, and no multiple scattering: this pass is what produces it
+            SkyIntegration integration =
+                skyIntegrateScattering(origin, dir, sunDir, 1.0, kSteps, true, false, false);
+            secondOrder += integration.luminance;
+            transferFactor += integration.multiScatterAs1;
+        }
+    }
+
+    float directions = float(kDirectionsTheta * kDirectionsPhi);
+    secondOrder /= directions;
+    transferFactor /= directions;
+
+    // Geometric series over all scattering orders, with the transfer factor clamped below one
+    vec3 allOrders = secondOrder / max(vec3(1.0) - min(transferFactor, vec3(0.98)), vec3(1e-6));
+
+    imageStore(multiScatterOut, coord, vec4(allOrders, 1.0));
+}

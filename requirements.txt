@@ -1,0 +1,6 @@
+torch>=2.1
+numpy
+OpenEXR>=3.3
+tqdm
+flip-evaluator
+Pillow

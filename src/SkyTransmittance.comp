@@ -1,0 +1,35 @@
+#version 460
+
+// Transmittance look-up table, the first of the tables in Hillaire's EGSR 2020 sky technique.
+//
+// A texel holds the fraction of light that survives the trip from a point in the atmosphere to the top of it,
+// given the altitude of that point and the zenith angle of the ray. The sky march reads it towards the sun at each
+// sample, and the sun disk along the view ray. It only depends on the medium.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define SKY_SET 0
+#define SKY_PARAMS_BINDING 0
+#include "Atmosphere.glsl"
+
+layout(set = 0, binding = 1, rgba32f) uniform image2D transmittanceOut;
+
+// The integral is smooth and the table is small, so a fixed step count is plenty
+const int kSteps = 40;
+
+void main()
+{
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(sky.transmittanceLutSize);
+    if (any(greaterThanEqual(coord, size))) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+
+    float viewHeight;
+    float cosZenith;
+    skyTransmittanceLutParams(uv, viewHeight, cosZenith);
+
+    imageStore(transmittanceOut, coord, vec4(skyComputeTransmittance(viewHeight, cosZenith, kSteps), 1.0));
+}
